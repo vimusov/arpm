@@ -2,13 +2,12 @@
 
 set -ueo pipefail
 
-readonly SUDO=${WITH_SUDO:-sudo}
-
 readonly THIS_FN=$(readlink -e "$0")
 LOCAL_REPO=''
 RESULT_DIR=''
 TARBALL_DIR=''
 MIRRORS_CONF='/etc/pacman.d/mirrorlist'
+EXTRA_REPOS=()
 
 readonly ORG_UID=$(id -u)
 readonly ORG_GID=$(id -g)
@@ -17,19 +16,12 @@ readonly SHARED_DIR="$THIS_DIR"/shared
 readonly HALF_CONT_NAME=half-backed-image
 readonly FULL_CONT_NAME=arch-makepkg
 readonly SRC_ARCH=archlinux-bootstrap-x86_64.tar.zst
-readonly ROOT_DIR="$THIS_DIR"/tmp-root
 readonly DST_IMG=bs.tar
 readonly IMG_URL="https://mirror.yandex.ru/archlinux/iso/latest/$SRC_ARCH"
 
 on_exit()
 {
-    if [ -d "$ROOT_DIR" ]; then
-        mountpoint -q "$ROOT_DIR" && $SUDO umount "$ROOT_DIR" || true
-        rmdir "$ROOT_DIR"
-    else
-        true
-    fi
-    $SUDO podman images | grep -qF  $HALF_CONT_NAME && $SUDO podman rmi --force $HALF_CONT_NAME
+    podman images | grep -qF  $HALF_CONT_NAME && podman rmi --force $HALF_CONT_NAME
     rm -rfv "$SHARED_DIR"
     [ -z "$TARBALL_DIR" ] || rm -rfv "$TARBALL_DIR"
     builtin exit 0
@@ -39,36 +31,45 @@ trap on_exit ERR EXIT
 
 cont_ready()
 {
-    $SUDO podman images | grep -qF  $FULL_CONT_NAME
+    podman images | grep -qF  $FULL_CONT_NAME
 }
 
 do_cleanup()
 {
     cont_ready || return 0
-    $SUDO podman rmi --force $FULL_CONT_NAME
+    podman rmi --force $FULL_CONT_NAME
 }
 
 do_bootstrap()
 {
-    [ -s "$DST_IMG" ] && return 0
+    [ -s "$THIS_DIR"/"$DST_IMG" ] && return 0
 
-	if ! [ -s "$SRC_ARCH" ]; then
-    	local loader=''
-    	for loader in aria2c wget curl; do
-        	type $loader > /dev/null 2>&1 && break
-    	done
-    	if [ -z "$loader" ]; then
-	        echo "ERROR: Loader is not found, aria2c or wget or curl needed." >&2
-        	exit 1
-    	fi
-	    $loader "$IMG_URL"
-	fi
+    if ! [ -s "$SRC_ARCH" ]; then
+        local loader=''
+        for loader in aria2c wget curl; do
+            type $loader > /dev/null 2>&1 && break
+        done
+        if [ -z "$loader" ]; then
+            echo "ERROR: Loader is not found, aria2c or wget or curl needed." >&2
+            exit 1
+        fi
+        $loader "$IMG_URL"
+    fi
 
-    mkdir "$ROOT_DIR"
-    $SUDO mount -t tmpfs -o size=2G none "$ROOT_DIR"
-    $SUDO bsdtar xf "$SRC_ARCH" -C "$ROOT_DIR" --strip-components=1
-    $SUDO tar cf "$THIS_DIR"/"$DST_IMG" -C "$ROOT_DIR" .
-    $SUDO chown "$ORG_UID":"$ORG_GID" "$DST_IMG"
+    bsdtar -cf "$THIS_DIR"/"$DST_IMG" \
+        -s ',^root\.x86_64/,,' -s ',^root\.x86_64$,,' \
+        @"$SRC_ARCH"
+}
+
+setup_extra_repos()
+{
+    EXTRA_REPOS=(
+        $(awk '/^Server\s*=\s*file:/ {
+                sub(/file:\/\//, "", $NF);
+                print "--volume " $NF ":" $NF ":ro";
+            }' /etc/pacman.conf
+        )
+    )
 }
 
 do_update()
@@ -77,17 +78,27 @@ do_update()
         "$THIS_DIR"/makepkg.sh /etc/{makepkg,pacman}.conf \
         "$MIRRORS_CONF"
 
+    # Disable pacman's download sandbox: rootless podman containers cannot
+    # apply the Landlock ruleset nor switch to the 'alpm' user, so pacman 7+
+    # would otherwise fail with "Operation not permitted".
+    if ! grep -qE '^[[:space:]]*DisableSandbox([[:space:]]*=|$)' \
+            "$SHARED_DIR"/pacman.conf; then
+        sed -i '/^\[options\]/a DisableSandbox' "$SHARED_DIR"/pacman.conf
+    fi
+
     do_bootstrap
 
     pushd "$THIS_DIR" > /dev/null
-    $SUDO podman build \
+    podman build \
         --network=host \
         --rm --force-rm --no-cache \
         --tag $HALF_CONT_NAME \
-        --volume "$SHARED_DIR":/shared .
+        --volume "$SHARED_DIR":/shared \
+        "${EXTRA_REPOS[@]}" \
+        .
     popd > /dev/null
 
-    $SUDO podman import \
+    podman import \
         "$SHARED_DIR"/new-rootfs.tar \
         $FULL_CONT_NAME
 }
@@ -115,10 +126,10 @@ Arguments:
         2. Path to directory - this directory is a directory with sources;
 
         3. Path to tarball file - the file will be extracted and its content
-           used as a sources;
+        used as a sources;
 
         4. URL with tarball - the file will be downloaded, extracted and its
-           content used as a sources;
+        content used as a sources;
 
 EOF
     exit 1
@@ -184,13 +195,13 @@ fi
 [ -n "$RESULT_DIR" ] || RESULT_DIR=$(readlink -m "$PWD"/out)
 mkdir -p "$RESULT_DIR"
 
+setup_extra_repos
 cont_ready || do_update
 
-$SUDO podman run -it --rm \
+podman run -it --rm \
     --network=host \
     --volume "$SRC_DIR":/sources:ro \
     --volume "$RESULT_DIR":/result \
+    "${EXTRA_REPOS[@]}" \
     ${LOCAL_REPO:+--volume "$LOCAL_REPO":/local_repo:ro} \
     $FULL_CONT_NAME /makepkg.sh "${CONT_ARGS[@]}"
-
-$SUDO chown -R "$ORG_UID":"$ORG_GID" "$RESULT_DIR"
