@@ -9,8 +9,6 @@ TARBALL_DIR=''
 MIRRORS_CONF='/etc/pacman.d/mirrorlist'
 EXTRA_REPOS=()
 
-readonly ORG_UID=$(id -u)
-readonly ORG_GID=$(id -g)
 readonly THIS_DIR="${THIS_FN%\/*}"
 readonly SHARED_DIR="$THIS_DIR"/shared
 readonly HALF_CONT_NAME=half-backed-image
