@@ -33,7 +33,7 @@ cont_ready()
     local created=$(podman image inspect --format '{{.Created}}' "$FULL_CONT_NAME")
     local created_ts=$(date -d "$created" +%s)
     local now_ts=$(date +%s)
-    (( now_ts - created_ts <= 14 * 24 * 60 * 60 ))
+    (( now_ts - created_ts <= 6 * 24 * 60 * 60 ))
 }
 
 do_cleanup()
@@ -58,9 +58,7 @@ do_bootstrap()
         $loader "$IMG_URL"
     fi
 
-    bsdtar -cf "$THIS_DIR"/"$DST_IMG" \
-        -s ',^root\.x86_64/,,' -s ',^root\.x86_64$,,' \
-        @"$SRC_ARCH"
+    bsdtar -cf "$THIS_DIR"/"$DST_IMG" -s ',^root\.x86_64/,,' -s ',^root\.x86_64$,,' @"$SRC_ARCH"
 }
 
 setup_extra_repos()
