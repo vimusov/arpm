@@ -21,7 +21,7 @@ readonly IMG_URL="https://mirror.yandex.ru/archlinux/iso/latest/$SRC_ARCH"
 
 on_exit()
 {
-    podman images | grep -qF  $HALF_CONT_NAME && podman rmi --force $HALF_CONT_NAME
+    podman images | grep -qF $HALF_CONT_NAME && podman rmi --force $HALF_CONT_NAME
     rm -rfv "$SHARED_DIR"
     [ -z "$TARBALL_DIR" ] || rm -rfv "$TARBALL_DIR"
     builtin exit 0
@@ -31,12 +31,16 @@ trap on_exit ERR EXIT
 
 cont_ready()
 {
-    podman images | grep -qF  $FULL_CONT_NAME
+    podman image exists "$FULL_CONT_NAME" || return 1
+    local created=$(podman image inspect --format '{{.Created}}' "$FULL_CONT_NAME")
+    local created_ts=$(date -d "$created" +%s)
+    local now_ts=$(date +%s)
+    (( now_ts - created_ts <= 14 * 24 * 60 * 60 ))
 }
 
 do_cleanup()
 {
-    cont_ready || return 0
+    podman image exists "$FULL_CONT_NAME" || return 0
     podman rmi --force $FULL_CONT_NAME
 }
 
@@ -78,11 +82,7 @@ do_update()
         "$THIS_DIR"/makepkg.sh /etc/{makepkg,pacman}.conf \
         "$MIRRORS_CONF"
 
-    # Disable pacman's download sandbox: rootless podman containers cannot
-    # apply the Landlock ruleset nor switch to the 'alpm' user, so pacman 7+
-    # would otherwise fail with "Operation not permitted".
-    if ! grep -qE '^[[:space:]]*DisableSandbox([[:space:]]*=|$)' \
-            "$SHARED_DIR"/pacman.conf; then
+    if ! grep -qE '^[[:space:]]*DisableSandbox([[:space:]]*=|$)' "$SHARED_DIR"/pacman.conf; then
         sed -i '/^\[options\]/a DisableSandbox' "$SHARED_DIR"/pacman.conf
     fi
 
@@ -98,22 +98,19 @@ do_update()
         .
     popd > /dev/null
 
-    podman import \
-        "$SHARED_DIR"/new-rootfs.tar \
-        $FULL_CONT_NAME
+    podman import "$SHARED_DIR"/new-rootfs.tar $FULL_CONT_NAME
 }
 
 usage()
 {
     local cur_dir=$(readlink -e "$PWD")
     cat >&2 << EOF
-Usage: ${0##*\/} [-h] [-e] [-i] [-r] [-u] [-m <FILE>] [-l <DIR>] [-o <DIR>] [SRC]
+Usage: ${0##*\/} [-h] [-e] [-i] [-r] [-m <FILE>] [-l <DIR>] [-o <DIR>] [SRC]
 
 Options:
     -e: Run shell if build failed;
     -i: Run pacman interactively;
     -r: Remove container and quit;
-    -u: Update container and quit;
     -m <FILE>: Use mirrorlist from the specified file;
     -l <DIR>: Use the directory as a local repository;
     -o <DIR>: The directory for the built packages ('$cur_dir/out' by default);
@@ -137,7 +134,7 @@ EOF
 
 CONT_ARGS=()
 
-while getopts "heirum:l:o:" opt; do
+while getopts "heirm:l:o:" opt; do
     case $opt in
         h)
             usage
@@ -150,11 +147,6 @@ while getopts "heirum:l:o:" opt; do
             ;;
         r)
             do_cleanup
-            exit $?
-            ;;
-        u)
-            do_cleanup
-            do_update
             exit $?
             ;;
         m)
